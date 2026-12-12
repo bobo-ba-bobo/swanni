@@ -7,6 +7,7 @@ const display = Black_Han_Sans({
   weight: "400",
   variable: "--font-display",
   display: "swap",
+  preload: false,
 });
 
 const mono = IBM_Plex_Mono({
@@ -21,6 +22,7 @@ const sans = IBM_Plex_Sans_KR({
   weight: ["300", "400", "500", "600"],
   variable: "--font-sans",
   display: "swap",
+  preload: false,
 });
 
 export const metadata: Metadata = {
