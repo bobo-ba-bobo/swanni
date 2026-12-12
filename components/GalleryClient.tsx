@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { useDisplayName, toDisplayName } from "@/lib/useUser";
+import GalleryImport from "@/components/GalleryImport";
 
 interface Photo {
   id: string;
@@ -267,6 +268,8 @@ export default function GalleryClient({
           loading…
         </p>
       )}
+
+      {!lockMonth && <GalleryImport me={me} onChanged={load} />}
 
       {selected && (
         <DayModal
