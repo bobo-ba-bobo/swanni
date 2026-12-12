@@ -16,6 +16,39 @@ const MIN_YEAR = 2026;
 const MIN_MONTH = 6; // 2026년 6월부터
 const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 const BUCKET = "gallery";
+const VIDEO_TYPES: Record<string, string> = {
+  mp4: "video/mp4",
+  mov: "video/quicktime",
+  m4v: "video/mp4",
+  webm: "video/webm",
+  ogv: "video/ogg",
+};
+const IMAGE_TYPES: Record<string, string> = {
+  jpg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  gif: "image/gif",
+  avif: "image/avif",
+};
+
+function isVideo(path: string) {
+  return /\.(mp4|mov|m4v|webm|ogv)$/i.test(path);
+}
+
+function fileFormat(file: File) {
+  const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
+  const type = file.type || VIDEO_TYPES[extension] || IMAGE_TYPES[extension];
+  if (type?.startsWith("image/") && /^[a-z0-9]+$/.test(extension) && !isVideo(file.name)) {
+    return { type, extension };
+  }
+  const canonicalExtension = Object.keys({ ...VIDEO_TYPES, ...IMAGE_TYPES }).find(
+    (ext) => (VIDEO_TYPES[ext] ?? IMAGE_TYPES[ext]) === type
+  );
+  if (!type || !canonicalExtension) return null;
+
+  const originalType = VIDEO_TYPES[extension] ?? IMAGE_TYPES[extension];
+  return { type, extension: originalType === type ? extension : canonicalExtension };
+}
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const ymd = (y: number, m: number, d: number) => `${y}-${pad(m)}-${pad(d)}`;
@@ -205,7 +238,9 @@ export default function GalleryClient({
                       className="flex-1 overflow-hidden rounded-sm bg-ink/5"
                     >
                       {/* eslint-disable-next-line @next/next/no-img-element */}
-                      {p.url && (
+                      {isVideo(p.path) ? (
+                        <span className="flex h-full items-center justify-center text-ink" aria-label="영상">▶</span>
+                      ) : p.url && (
                         <img
                           src={p.url}
                           alt=""
@@ -264,6 +299,7 @@ function DayModal({
 }) {
   const [text, setText] = useState(caption);
   const [uploading, setUploading] = useState(false);
+  const [uploadErrors, setUploadErrors] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
 
   const [y, m, d] = day.split("-").map(Number);
@@ -280,24 +316,44 @@ function DayModal({
     await onChanged();
   }
 
-  async function upload(files: FileList | null) {
-    if (!files || !files.length) return;
+  async function upload(files: File[]) {
+    if (!files.length) return;
     setUploading(true);
+    setUploadErrors([]);
     const supabase = createClient();
-    for (const file of Array.from(files)) {
-      const ext = (file.name.split(".").pop() || "jpg").toLowerCase();
-      const path = `${day}/${crypto.randomUUID()}.${ext}`;
-      const { error } = await supabase.storage
-        .from(BUCKET)
-        .upload(path, file, { contentType: file.type || undefined });
-      if (!error) {
-        await supabase
+    const errors: string[] = [];
+    try {
+      for (const file of files) {
+        const format = fileFormat(file);
+        if (!format) {
+          errors.push(`${file.name} — 지원되지 않는 형식이에요.`);
+          continue;
+        }
+        const path = `${day}/${crypto.randomUUID()}.${format.extension}`;
+        const { error: uploadError } = await supabase.storage
+          .from(BUCKET)
+          .upload(path, file, { contentType: format.type });
+        if (uploadError) {
+          errors.push(`${file.name} — ${uploadError.message}`);
+          continue;
+        }
+
+        const { error: insertError } = await supabase
           .from("gallery_photos")
           .insert({ day, path, created_by: me });
+        if (insertError) {
+          const { error: cleanupError } = await supabase.storage.from(BUCKET).remove([path]);
+          errors.push(`${file.name} — ${insertError.message}`);
+          if (cleanupError) errors.push(`${file.name} — 임시 파일 정리에 실패했어요.`);
+        }
       }
+      await onChanged();
+    } catch {
+      errors.push("연결이 끊겼어요. 갤러리에 올라간 파일을 확인한 뒤 다시 시도해 주세요.");
+    } finally {
+      setUploadErrors(errors);
+      setUploading(false);
     }
-    setUploading(false);
-    await onChanged();
   }
 
   async function removePhoto(p: Photo) {
@@ -355,20 +411,30 @@ function DayModal({
                 className="group relative aspect-square overflow-hidden rounded-xl border-2 border-ink bg-ink/5"
               >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                {p.url && (
+                {p.url && (isVideo(p.path) ? (
+                  <video
+                    src={p.url}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    aria-label={`${day} 영상`}
+                    className="h-full w-full bg-black object-contain"
+                  />
+                ) : (
                   <img
                     src={p.url}
                     alt=""
                     className="h-full w-full object-cover"
                   />
-                )}
+                ))}
                 <button
                   onClick={() => removePhoto(p)}
-                  className="absolute right-1.5 top-1.5 rounded-full border-2 border-ink bg-bone-card px-1.5 font-mono text-xs opacity-0 transition group-hover:opacity-100"
+                  aria-label="갤러리 파일 삭제"
+                  className={`absolute right-1.5 top-1.5 rounded-full border-2 border-ink bg-bone-card px-1.5 font-mono text-xs ${isVideo(p.path) ? "" : "sm:opacity-0 sm:transition sm:group-hover:opacity-100 sm:focus:opacity-100"}`}
                 >
                   ✕
                 </button>
-                {p.created_by && (
+                {p.created_by && !isVideo(p.path) && (
                   <span className="absolute bottom-1 left-1 rounded-full bg-ink/70 px-1.5 font-mono text-[10px] text-bone-card">
                     {toDisplayName(p.created_by)}
                   </span>
@@ -380,16 +446,25 @@ function DayModal({
 
         {/* upload */}
         <label className="flex cursor-pointer items-center justify-center rounded-xl border-2 border-dashed border-ink/40 px-4 py-6 font-mono text-sm text-ink-soft transition hover:border-ink hover:text-ink">
-          {uploading ? "올리는 중…" : "+ 사진 추가 (여러 장 가능)"}
+          {uploading ? "올리는 중…" : "+ 사진·영상 추가 (여러 파일 가능)"}
           <input
             type="file"
-            accept="image/*"
+            accept="image/*,.mp4,.mov,.m4v,.webm,.ogv"
             multiple
             className="hidden"
             disabled={uploading}
-            onChange={(e) => upload(e.target.files)}
+            onChange={(e) => {
+              const files = Array.from(e.currentTarget.files ?? []);
+              e.currentTarget.value = "";
+              void upload(files);
+            }}
           />
         </label>
+        {uploadErrors.length > 0 && (
+          <ul role="alert" className="mt-2 space-y-1 break-words text-sm text-ink">
+            {uploadErrors.map((error, index) => <li key={index}>{error}</li>)}
+          </ul>
+        )}
       </div>
     </div>
   );

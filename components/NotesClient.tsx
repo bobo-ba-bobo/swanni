@@ -5,6 +5,13 @@ import { createClient } from "@/lib/supabase/client";
 import { useDisplayName, toDisplayName } from "@/lib/useUser";
 import type { Item } from "@/lib/types";
 
+const noteDate = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Seoul",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
 export default function NotesClient() {
   const [items, setItems] = useState<Item[]>([]);
   const [title, setTitle] = useState("");
@@ -116,11 +123,12 @@ export default function NotesClient() {
               {item.body && (
                 <p className="whitespace-pre-wrap text-ink-soft">{item.body}</p>
               )}
-              {item.created_by && (
-                <p className="mt-3 font-mono text-xs text-ink-faint">
-                  — {toDisplayName(item.created_by)}
-                </p>
-              )}
+              <p className="mt-3 flex flex-wrap items-center gap-x-2 font-mono text-xs text-ink-faint">
+                {item.created_by && <span>— {toDisplayName(item.created_by)}</span>}
+                <time dateTime={item.created_at}>
+                  {noteDate.format(new Date(item.created_at)).replace(/-/g, "").slice(2)}
+                </time>
+              </p>
             </article>
           ))}
         </div>
