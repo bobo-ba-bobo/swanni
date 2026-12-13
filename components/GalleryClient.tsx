@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { useDisplayName, toDisplayName } from "@/lib/useUser";
 import GalleryImport from "@/components/GalleryImport";
@@ -10,7 +10,6 @@ interface Photo {
   day: string;
   path: string;
   created_by: string | null;
-  url?: string;
 }
 
 const MIN_YEAR = 2026;
@@ -34,6 +33,47 @@ const IMAGE_TYPES: Record<string, string> = {
 
 function isVideo(path: string) {
   return /\.(mp4|mov|m4v|webm|ogv)$/i.test(path);
+}
+
+const URL_TTL = 3600;
+type UrlCache = Map<string, { url: string; expires: number }>;
+const NO_PHOTOS: Photo[] = [];
+
+function useGalleryUrls(paths: string[], cache: UrlCache) {
+  const [urls, setUrls] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    let active = true;
+    const now = Date.now();
+    const available: Record<string, string> = {};
+    const missing = paths.filter((path) => {
+      const entry = cache.get(path);
+      if (!entry || entry.expires <= now) return true;
+      available[path] = entry.url;
+      return false;
+    });
+    setUrls(available);
+
+    if (missing.length) {
+      void createClient().storage.from(BUCKET)
+        .createSignedUrls(missing, URL_TTL)
+        .then(({ data }) => {
+          for (const entry of data ?? []) {
+            if (!entry.path || !entry.signedUrl) continue;
+            cache.set(entry.path, {
+              url: entry.signedUrl,
+              expires: now + (URL_TTL - 60) * 1000,
+            });
+            available[entry.path] = entry.signedUrl;
+          }
+          if (active) setUrls({ ...available });
+        });
+    }
+
+    return () => { active = false; };
+  }, [paths, cache]);
+
+  return urls;
 }
 
 function fileFormat(file: File) {
@@ -77,6 +117,9 @@ export default function GalleryClient({
   const [selected, setSelected] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const me = useDisplayName();
+  const urlCache = useRef<UrlCache>(new Map()).current;
+  const requestId = useRef(0);
+  const activeMonth = useRef<string | null>(null);
 
   const range = useMemo(() => {
     const last = new Date(year, month, 0).getDate();
@@ -84,37 +127,29 @@ export default function GalleryClient({
   }, [year, month]);
 
   const load = useCallback(async () => {
+    if (activeMonth.current !== range.start) return;
+    const request = ++requestId.current;
     setLoading(true);
     const supabase = createClient();
     const [{ data: photos }, { data: days }] = await Promise.all([
       supabase
         .from("gallery_photos")
-        .select("*")
+        .select("id, day, path, created_by")
         .gte("day", range.start)
         .lte("day", range.end)
         .order("created_at", { ascending: true }),
       supabase
         .from("gallery_days")
-        .select("*")
+        .select("day, caption")
         .gte("day", range.start)
         .lte("day", range.end),
     ]);
 
-    const list = (photos as Photo[]) ?? [];
-    const paths = list.map((p) => p.path);
-    const urlMap: Record<string, string> = {};
-    if (paths.length) {
-      const { data: signed } = await supabase.storage
-        .from(BUCKET)
-        .createSignedUrls(paths, 60 * 60);
-      for (const s of signed ?? []) {
-        if (s.path && s.signedUrl) urlMap[s.path] = s.signedUrl;
-      }
-    }
+    if (request !== requestId.current) return;
 
     const grouped: Record<string, Photo[]> = {};
-    for (const p of list) {
-      (grouped[p.day] ??= []).push({ ...p, url: urlMap[p.path] });
+    for (const photo of photos ?? []) {
+      (grouped[photo.day] ??= []).push(photo);
     }
     const caps: Record<string, string> = {};
     for (const d of days ?? []) caps[d.day] = d.caption ?? "";
@@ -125,6 +160,7 @@ export default function GalleryClient({
   }, [range.start, range.end]);
 
   useEffect(() => {
+    activeMonth.current = range.start;
     load();
     const supabase = createClient();
     const channel = supabase
@@ -141,9 +177,17 @@ export default function GalleryClient({
       )
       .subscribe();
     return () => {
+      activeMonth.current = null;
+      requestId.current++;
       supabase.removeChannel(channel);
     };
-  }, [load]);
+  }, [load, range.start]);
+
+  const previewPaths = useMemo(() => Object.entries(photosByDay)
+    .filter(([day]) => day >= range.start && day <= range.end)
+    .map(([, [preview]]) => preview.path)
+    .filter((path) => !isVideo(path)), [photosByDay, range.start, range.end]);
+  const previewUrls = useGalleryUrls(previewPaths, urlCache);
 
   const atMin = year === MIN_YEAR && month === MIN_MONTH;
   function prev() {
@@ -213,6 +257,7 @@ export default function GalleryClient({
           if (d === null) return <div key={`b${i}`} />;
           const key = ymd(year, month, d);
           const photos = photosByDay[key] ?? [];
+          const preview = photos[0];
           const hasCaption = !!captions[key];
           const isToday = key === todayStr;
           return (
@@ -231,25 +276,20 @@ export default function GalleryClient({
                   </span>
                 )}
               </div>
-              {photos.length > 0 ? (
-                <div className="mt-1 flex flex-1 gap-0.5 overflow-hidden">
-                  {photos.slice(0, 3).map((p) => (
-                    <div
-                      key={p.id}
-                      className="flex-1 overflow-hidden rounded-sm bg-ink/5"
-                    >
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      {isVideo(p.path) ? (
-                        <span className="flex h-full items-center justify-center text-ink" aria-label="영상">▶</span>
-                      ) : p.url && (
-                        <img
-                          src={p.url}
-                          alt=""
-                          className="h-full w-full object-cover"
-                        />
-                      )}
-                    </div>
-                  ))}
+              {preview ? (
+                <div className="mt-1 flex flex-1 overflow-hidden rounded-sm bg-ink/5">
+                  {isVideo(preview.path) ? (
+                    <span className="flex h-full w-full items-center justify-center text-ink" aria-label="영상">▶</span>
+                  ) : previewUrls[preview.path] && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={previewUrls[preview.path]}
+                      alt=""
+                      loading="lazy"
+                      decoding="async"
+                      className="h-full w-full object-cover"
+                    />
+                  )}
                 </div>
               ) : (
                 hasCaption && (
@@ -273,9 +313,11 @@ export default function GalleryClient({
 
       {selected && (
         <DayModal
+          key={selected}
           day={selected}
           me={me}
-          photos={photosByDay[selected] ?? []}
+          photos={photosByDay[selected] ?? NO_PHOTOS}
+          urlCache={urlCache}
           caption={captions[selected] ?? ""}
           onClose={() => setSelected(null)}
           onChanged={load}
@@ -289,6 +331,7 @@ function DayModal({
   day,
   me,
   photos,
+  urlCache,
   caption,
   onClose,
   onChanged,
@@ -296,11 +339,14 @@ function DayModal({
   day: string;
   me: string;
   photos: Photo[];
+  urlCache: UrlCache;
   caption: string;
   onClose: () => void;
   onChanged: () => Promise<void> | void;
 }) {
-  const [text, setText] = useState(caption);
+  const paths = useMemo(() => photos.map((photo) => photo.path), [photos]);
+  const urls = useGalleryUrls(paths, urlCache);
+  const [draft, setDraft] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadErrors, setUploadErrors] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
@@ -309,10 +355,11 @@ function DayModal({
   const weekday = WEEKDAYS[new Date(y, m - 1, d).getDay()];
 
   async function saveCaption() {
+    if (draft === null) return;
     setSaving(true);
     const supabase = createClient();
     await supabase.from("gallery_days").upsert(
-      { day, caption: text.trim() || null, created_by: me, updated_at: new Date().toISOString() },
+      { day, caption: draft.trim() || null, created_by: me, updated_at: new Date().toISOString() },
       { onConflict: "day" }
     );
     setSaving(false);
@@ -394,8 +441,8 @@ function DayModal({
 
         {/* caption */}
         <textarea
-          value={text}
-          onChange={(e) => setText(e.target.value)}
+          value={draft ?? caption}
+          onChange={(e) => setDraft(e.target.value)}
           onBlur={saveCaption}
           placeholder="이 날 뭐했지…"
           rows={2}
@@ -414,19 +461,21 @@ function DayModal({
                 className="group relative aspect-square overflow-hidden rounded-xl border-2 border-ink bg-ink/5"
               >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                {p.url && (isVideo(p.path) ? (
+                {urls[p.path] && (isVideo(p.path) ? (
                   <video
-                    src={p.url}
+                    src={urls[p.path]}
                     controls
                     playsInline
-                    preload="metadata"
+                    preload="none"
                     aria-label={`${day} 영상`}
                     className="h-full w-full bg-black object-contain"
                   />
                 ) : (
                   <img
-                    src={p.url}
+                    src={urls[p.path]}
                     alt=""
+                    loading="lazy"
+                    decoding="async"
                     className="h-full w-full object-cover"
                   />
                 ))}
